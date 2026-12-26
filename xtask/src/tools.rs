@@ -53,6 +53,26 @@ impl Tools for System {
     fn output(&mut self, program: &str, args: &[String]) -> Res<String> {
         let mut cmd = std::process::Command::new(program);
         cmd.args(args).current_dir(repo_root());
+        if args.first().is_some_and(|arg| arg == "rustc") {
+            println!("$ {program} {}", args.join(" "));
+            let out = cmd
+                .stderr(std::process::Stdio::inherit())
+                .output()
+                .map_err(|e| format!("{program}: {e}"))?;
+            let messages = String::from_utf8_lossy(&out.stdout);
+            if !out.status.success() {
+                let errors: Vec<_> = messages
+                    .lines()
+                    .filter(|s| s.contains("\"reason\":\"compiler-message\""))
+                    .collect();
+                return Err(format!(
+                    "{program} rustc failed ({}):\n{}",
+                    out.status,
+                    errors.join("\n")
+                ));
+            }
+            return Ok(messages.into_owned());
+        }
         crate::util::run_capture(&mut cmd).map(|s| s.trim().to_owned())
     }
 }

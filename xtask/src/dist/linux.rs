@@ -25,7 +25,7 @@ use super::{
     strs, strs_with, write,
 };
 use crate::tools::Tools;
-use crate::util::Res;
+use crate::util::{Res, read, write_if_changed};
 
 /// The platform `dist` builds when `--platform` names none: Vulkan, the only one on Linux.
 pub const DEFAULT_PLATFORM: Platform = Platform::Vulkan;
@@ -107,22 +107,26 @@ pub fn dist(
         .run("make", &firmware_args(firmware, &firmware_build))
         .map_err(|e| format!("{e}: the option ROM did not build (it needs clang and lld)"))?;
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    tools.run(&cargo, &cargo_args(o))?;
     let built = target_dir.join(o.profile.dir());
     let [archive, shared, pc, include, rom] = layout().map(|p| o.out.join(p));
 
-    localize(
-        tools,
-        &built.join("libreims_vgpu_c.a"),
-        &target_dir.join(LOCALIZED),
-        &archive,
-    )?;
-    install(&built.join("libreims_vgpu_c.so"), &shared, 0o755)?;
-    install(header, &include, 0o644)?;
+    let input = built.join("libreims_vgpu_c.a");
+    let work = target_dir.join(LOCALIZED);
+    if !o.static_only {
+        tools.run(&cargo, &cargo_args(o))?;
+        localize(tools, &input, &work, &archive)?;
+        install(&built.join("libreims_vgpu_c.so"), &shared, 0o755)?;
+    }
     // Asked after the tree has its libraries: this build of the archive alone replaces the one
     // in the target dir, not the one installed.
     let libs = native_static_libs(&tools.output(&cargo, &static_libs_args(o))?)?;
-    write(&pc, &pc_file(env!("CARGO_PKG_VERSION"), &libs))?;
+    if o.static_only {
+        localize_if_changed(tools, &input, &work, &archive)?;
+    }
+    if !o.static_only || read(&include).ok().as_ref() != Some(&read(header)?) {
+        install(header, &include, 0o644)?;
+    }
+    write_if_changed(&pc, &pc_file(env!("CARGO_PKG_VERSION"), &libs))?;
     install(&firmware_build.join(ROM), &rom, 0o644)?;
     println!("{}", rom_line(tools, &rom)?);
     Ok(o.out.clone())
@@ -133,6 +137,41 @@ const LOCALIZED: &str = "dist-localized";
 
 /// The prefix of every symbol the archive keeps global: the C API's functions.
 const API_PREFIX: &str = "rvg_";
+
+fn localize_if_changed(
+    tools: &mut dyn Tools,
+    built: &Path,
+    work: &Path,
+    archive: &Path,
+) -> Res<()> {
+    use std::os::unix::fs::MetadataExt;
+    let identity = |path: &Path| -> Res<String> {
+        let m = path
+            .metadata()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(format!(
+            "{}:{}:{}:{}:{}",
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.ctime(),
+            m.ctime_nsec()
+        ))
+    };
+    let stamp = work.join("static-inputs");
+    let key = format!(
+        "{} {}",
+        identity(built)?,
+        identity(&std::env::current_exe().map_err(|e| e.to_string())?)?
+    );
+    if let (Ok(previous), Ok(output)) = (std::fs::read_to_string(&stamp), identity(archive))
+        && previous == format!("{key} {output}")
+    {
+        return Ok(());
+    }
+    localize(tools, built, work, archive)?;
+    write(&stamp, &format!("{key} {}", identity(archive)?))
+}
 
 /// Writes `archive`, the archive installed, from `built`, Cargo's, in `work` (module doc): its
 /// members linked into one object, every global symbol but the C API's made local, archived
@@ -391,6 +430,45 @@ mod tests {
     /// `nm -P`'s listing of the localized archive: its member, then the C API's functions.
     const LOCALIZED_ARCHIVE: &str = "libreims_vgpu.a[reims_vgpu.o]:\n\
                                      rvg_device_create T 1000 20\nrvg_status_message T 1020 8\n";
+
+    #[test]
+    fn static_dist_rechecks_cargo_and_reuses_only_a_valid_archive() {
+        let (root, target, header, firmware) = built("static");
+        let o = options(&["--static-only"], &target);
+        assert_eq!(o.out, target.join("dist-static"));
+        let archive = o.out.join("lib/libreims_vgpu.a");
+        let build = || {
+            let mut tools = Programs::new(OBJECT, LOCALIZED_ARCHIVE);
+            dist(&mut tools, &o, &target, &header, &firmware).unwrap();
+            let calls = tools.log.lines();
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|s| s.contains("rustc --profile"))
+                    .count(),
+                1
+            );
+            assert!(calls[1].ends_with(" -- --print native-static-libs"));
+            assert!(!o.out.join("lib/libreims_vgpu.so").exists());
+            assert_eq!(std::fs::read(&archive).unwrap(), b"localized");
+            calls.iter().any(|s| s.starts_with("ld -r "))
+        };
+        assert!(build());
+        assert!(!build());
+        put(&header, "changed");
+        assert!(!build());
+        assert_eq!(
+            std::fs::read(o.out.join("include/reims_vgpu.h")).unwrap(),
+            b"changed"
+        );
+        put(&target.join("release/libreims_vgpu_c.a"), "another archive");
+        assert!(build());
+        put(&archive, "damaged");
+        assert!(build());
+        std::fs::remove_file(&archive).unwrap();
+        assert!(build());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn dist_writes_the_tree_with_rustcs_libraries() {
