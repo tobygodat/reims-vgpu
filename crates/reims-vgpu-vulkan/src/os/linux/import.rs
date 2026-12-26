@@ -1118,7 +1118,7 @@ mod tests {
         use reims_vgpu_core::testkit::capture::catch_death;
 
         let vm = LinuxVm::new();
-        let at = vm.allocate_anywhere(PAGE).unwrap();
+        let at = LinuxVm::anonymous_pages(PAGE);
         let ranges = [ResourceAddressRange {
             address: at.addr().to_u64(),
             length: PAGE,
@@ -1139,10 +1139,13 @@ mod tests {
     #[test]
     fn memory_without_a_file_is_imported_as_it_is() {
         let vm = LinuxVm::new();
-        let at = vm.allocate_anywhere(PAGE).unwrap();
+        let at = LinuxVm::anonymous_pages(PAGE);
         assert!(vm.protect_max(at, PAGE, VmProt::READ).is_ok());
         let p = NonNull::new(at.as_ptr::<u8>()).unwrap();
-        assert_eq!(import_view(p, PAGE, true).at(), p);
+        let view = import_view(p, PAGE, true);
+        assert_eq!(view.at(), p);
+        assert!(!view.twinned() && !view.vouched());
+        drop(view);
         assert!(vm.deallocate(at, PAGE).is_success());
     }
 

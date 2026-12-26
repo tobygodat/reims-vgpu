@@ -735,8 +735,7 @@ mod tests {
     }
 
     /// Core's aliasable range (the detach heap's temporary) reports its pages as a fresh range
-    /// does, and a view can be made of it, as Mach's remap of any allocation: on Linux a range
-    /// of `allocate_anywhere`'s has no file behind it, and a view of it is refused
+    /// does, and a view can be made of it. Linux refuses a view of private anonymous pages.
     #[test]
     fn an_aliasable_range_reports_its_pages_and_takes_a_view() {
         let vm = VulkanVm {
@@ -747,8 +746,9 @@ mod tests {
         let at = vm.allocate_aliasable(page + 0x100).unwrap();
         assert_eq!(take(), [(at, 2 * page, true)]);
         let view = vm.allocate_anywhere(2 * page).unwrap();
-        let _ = take();
+        assert_eq!(take(), [(view, 2 * page, true)]);
         vm.remap_shared_overwrite(view, at, 2 * page).unwrap();
+        assert_eq!(take(), [(view, 2 * page, true)]);
         // SAFETY: both ranges are mapped, read and write, and show the same pages.
         unsafe {
             at.wrapping_add(page + 5)
@@ -759,9 +759,18 @@ mod tests {
                 0x3c
             );
         }
+        #[cfg(target_os = "linux")]
+        let anonymous = OsVm::anonymous_pages(page);
+        #[cfg(target_os = "macos")]
         let anonymous = vm.allocate_anywhere(page).unwrap();
-        let refused = vm.remap_shared_overwrite(view, anonymous, page);
-        assert_eq!(refused.is_err(), cfg!(target_os = "linux"));
+        let result = vm.remap_shared_overwrite(view, anonymous, page);
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(result, Err(KernReturn(1)));
+            assert_eq!(take(), []);
+        }
+        #[cfg(target_os = "macos")]
+        assert_eq!(result, Ok(view));
         for (range, length) in [(view, 2 * page), (at, 2 * page), (anonymous, page)] {
             assert!(vm.deallocate(range, length).is_success());
         }

@@ -1295,6 +1295,13 @@ pub(crate) mod tests {
         page_size()
     }
 
+    impl LinuxVm {
+        pub(crate) fn anonymous_pages(length: u64) -> HostAddr {
+            let at = anonymous(None, length, "a test's private pages").unwrap();
+            HostAddr::from_addr(at.to_usize())
+        }
+    }
+
     fn read(a: HostAddr, off: u64) -> u8 {
         // SAFETY: test memory this test mapped readable.
         unsafe { a.wrapping_add(off).as_ptr::<u8>().read_volatile() }
@@ -1458,13 +1465,15 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!((read(again, 0), read(again, p + 3)), ((n - 3) as u8, 0x5a));
         // A run of no file: refused at its index, the run before it mapped.
-        let none = v.allocate_anywhere(p).unwrap();
+        let none = LinuxVm::anonymous_pages(p);
         let other = v.allocate_anywhere(2 * p).unwrap();
+        write(other, p, 0x77);
         assert_eq!(
             v.remap_runs_shared_overwrite(other, &[(src, p), (none, p)]),
             Err((1, INVALID_ADDRESS))
         );
         assert_eq!(read(other, 9), 0xa5);
+        assert_eq!(read(other, p), 0x77);
         for (a, len) in [(at, n), (again, 2), (none, 1), (other, 2), (src, n)] {
             assert!(v.deallocate(a, len * p).is_success());
         }
@@ -1629,24 +1638,44 @@ pub(crate) mod tests {
         assert_eq!((v.page_size(), v.page_shift()), (4096, 12));
     }
 
-    /// An allocation anywhere is page-aligned and zero-filled, and no view can be made of it;
-    /// one of 0 bytes is address 0, as Mach's is; one the address space cannot hold is refused
+    /// Private anonymous pages are zero-filled and cannot be remapped, unlike a VM allocation.
     #[test]
     fn an_allocation_is_zeros_no_view_is_made_of() {
         let v = vm();
         let len = 2 * page();
-        let a = v.allocate_anywhere(len).unwrap();
+        let a = LinuxVm::anonymous_pages(len);
         assert_eq!(a.addr().to_u64() % page(), 0);
         assert_eq!((read(a, 0), read(a, len - 1)), (0, 0));
         write(a, 7, 0xa5);
         let dst = v.allocate_anywhere(len).unwrap();
         assert_eq!(v.remap_shared_overwrite(dst, a, len), Err(INVALID_ADDRESS));
+        assert_eq!(read(dst, 7), 0);
+        assert!(v.deallocate(a, len).is_success());
+        assert!(v.deallocate(dst, len).is_success());
+        assert!(!mapped(a));
+    }
+
+    #[test]
+    fn an_allocation_anywhere_is_zeroed_and_aliasable() {
+        use reims_vgpu_core::testkit::capture::catch_death;
+
+        let v = vm();
+        let len = 2 * page();
+        let a = v.allocate_anywhere(len).unwrap();
+        assert_eq!(a.addr().to_u64() % page(), 0);
+        assert_eq!((read(a, 0), read(a, len - 1)), (0, 0));
+        let dst = v.allocate_anywhere(len).unwrap();
+        write(a, 7, 0xa5);
+        assert_eq!(v.remap_shared_overwrite(dst, a, len), Ok(dst));
+        assert_eq!(read(dst, 7), 0xa5);
+        write(dst, len - 1, 0x5a);
+        assert_eq!(read(a, len - 1), 0x5a);
         assert_eq!(v.allocate_anywhere(0), Ok(HostAddr::NULL));
-        assert!(
-            !v.allocate_anywhere(u64::MAX - page())
-                .unwrap_err()
-                .is_success()
-        );
+        assert_eq!(v.allocate_anywhere(u64::MAX), Err(NO_SPACE));
+        let too_large = || v.allocate_anywhere(u64::MAX - page());
+        let site = catch_death(too_large).unwrap_err();
+        assert_eq!((site.kind, site.file), (DeathKind::Abort, "ftruncate"));
+        assert_eq!(crate::answer::relaxed(too_large), Err(NO_SPACE));
         assert!(v.deallocate(a, len).is_success());
         assert!(v.deallocate(dst, len).is_success());
         assert!(!mapped(a));
@@ -1700,16 +1729,22 @@ pub(crate) mod tests {
         v.allocate_fixed_overwrite(view.wrapping_add(page() + 1), 1)
             .unwrap();
         assert_eq!((read(view, 0), read(view, page())), (3, 0));
+        let mixed = LinuxVm::anonymous_pages(2 * page());
+        v.remap_shared_overwrite(mixed, view, page()).unwrap();
         let copy = v.allocate_anywhere(2 * page()).unwrap();
         assert_eq!(
-            v.remap_shared_overwrite(copy, view, 2 * page()),
+            v.remap_shared_overwrite(copy, mixed, 2 * page()),
             Err(INVALID_ADDRESS)
         );
         assert_eq!(read(copy, 0), 0, "nothing was mapped");
-        v.remap_shared_overwrite(copy, view, page()).unwrap();
+        v.remap_shared_overwrite(copy, mixed, page()).unwrap();
         assert_eq!(read(copy, 0), 3);
-        for (at, len) in [(view, 2), (copy, 2), (a, 2), (b, 2)] {
-            assert!(v.deallocate(at, len * page()).is_success());
+        v.remap_shared_overwrite(copy.wrapping_add(page()), view.wrapping_add(page()), page())
+            .unwrap();
+        write(copy, page(), 4);
+        assert_eq!((read(view, page()), read(a, page())), (4, 2));
+        for at in [view, mixed, copy, a, b] {
+            assert!(v.deallocate(at, 2 * page()).is_success());
         }
     }
 
@@ -1796,7 +1831,7 @@ pub(crate) mod tests {
         let rw = libc::PROT_READ | libc::PROT_WRITE;
         // The source: a run of a file of 0x11s, then a registration of a file of 0x22s whose
         // descriptor is read-only, which the kernel refuses to map shared and writable.
-        let src = v.allocate_anywhere(2 * p).unwrap();
+        let src = LinuxVm::anonymous_pages(2 * p);
         let first = src.addr().to_u64();
         let ones = Backing {
             fd: page_file(0x11, false),
@@ -1813,7 +1848,7 @@ pub(crate) mod tests {
         assert_eq!(files::pieces(first, 2 * p).map(|ps| ps.len()), Some(2));
 
         // A target whose first page is a view of a file of 0x33s.
-        let view = v.allocate_anywhere(2 * p).unwrap();
+        let view = LinuxVm::anonymous_pages(2 * p);
         let threes = allocate_aliasable(p).unwrap();
         write(threes, 0, 0x33);
         v.remap_shared_overwrite(view, threes, p).unwrap();
@@ -1826,10 +1861,14 @@ pub(crate) mod tests {
         assert_eq!(read(threes, 1), 0x34, "the same pages");
         let shown = files::pieces(view.addr().to_u64(), p).unwrap();
         assert_eq!((shown.len(), shown[0].prot), (1, rw));
+        let original = files::pieces(threes.addr().to_u64(), p).unwrap();
+        assert!(Arc::ptr_eq(&shown[0].backing.fd, &original[0].backing.fd));
+        assert_eq!(shown[0].backing.offset, original[0].backing.offset);
         assert!(files::pieces(view.addr().to_u64() + p, p).is_none());
 
         // A target of a reservation's bytes of no file.
-        let reserved = v.allocate_anywhere(2 * p).unwrap();
+        let reserved = LinuxVm::anonymous_pages(2 * p);
+        write(reserved, p, 0x55);
         assert_eq!(
             v.remap_shared_overwrite(reserved, src, 2 * p),
             Err(PROTECTION_FAILURE)
@@ -1840,6 +1879,9 @@ pub(crate) mod tests {
             "zeros, no access"
         );
         assert!(v.readable(reserved.wrapping_add(p), p), "untouched");
+        assert_eq!(read(reserved, p), 0x55);
+        v.protect_max(reserved, p, VmProt::READ).unwrap();
+        assert_eq!(read(reserved, 0), 0);
 
         drop(held);
         files::forget(first, p);
@@ -1855,7 +1897,8 @@ pub(crate) mod tests {
         let v = vm();
         let p = page();
         let a = allocate_aliasable(2 * p).unwrap();
-        let anon = v.allocate_anywhere(2 * p).unwrap();
+        let anon = LinuxVm::anonymous_pages(2 * p);
+        assert_eq!(files::readable(anon.addr().to_u64(), 2 * p), None);
         assert!(v.readable(a, 2 * p) && v.readable(anon, 2 * p) && v.readable(a, 0));
         v.protect_max(a.wrapping_add(p), p, VmProt::NONE).unwrap();
         v.protect_max(anon.wrapping_add(p), p, VmProt::NONE)

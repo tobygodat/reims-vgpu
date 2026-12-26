@@ -375,7 +375,7 @@ mod tests {
     fn a_view_past_the_budget_dies_before_anything_is_mapped() {
         let v = LinuxVm::new();
         let src = vm::allocate_aliasable(64 * PAGE).unwrap();
-        let at = v.allocate_anywhere(64 * PAGE).unwrap();
+        let at = LinuxVm::anonymous_pages(64 * PAGE);
         let page = |base: HostAddr, i: u64| base.wrapping_add(i * PAGE);
         let limit = Limit::room(8);
         // Pages in reverse: a mapping each, until the budget ends the process at one.
@@ -426,7 +426,7 @@ mod tests {
         use reims_vgpu_core::platform::os::vm::KernReturn;
         let v = LinuxVm::new();
         let src = vm::allocate_aliasable(64 * PAGE).unwrap();
-        let at = v.allocate_anywhere(64 * PAGE).unwrap();
+        let at = LinuxVm::anonymous_pages(64 * PAGE);
         let ro = vm::allocate_aliasable(PAGE).unwrap();
         assert!(v.protect_max(ro, PAGE, VmProt::READ).is_ok());
         let p = std::ptr::NonNull::new(ro.as_ptr::<u8>()).unwrap();

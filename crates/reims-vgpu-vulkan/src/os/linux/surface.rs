@@ -1244,9 +1244,8 @@ mod tests {
     /// A surface over pages no file is behind is refused, nothing left mapped
     #[test]
     fn pages_without_a_file_are_refused() {
-        let vm = LinuxVm::new();
         let page = page_size();
-        let at = vm.allocate_anywhere(2 * page).unwrap().addr().to_u64();
+        let at = LinuxVm::anonymous_pages(2 * page).addr().to_u64();
         let ranges: Vec<_> = (0..2)
             .map(|i| PhysicalMemoryRange {
                 physical_address: at + i * page,
