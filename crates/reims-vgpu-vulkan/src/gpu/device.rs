@@ -3028,7 +3028,7 @@ pub(crate) mod tests {
             (counts.host_imports_live, dma_bufs)
         };
         for (surface, cores) in surfaces {
-            let base = surface.base_address();
+            let remaining = OsVm::watch_shared_mapping(surface.base_address(), LEN);
             let before = imports();
             let texture = d
                 .new_texture_on_surface(&bgra(64, 32, 0), Some(&surface), 0)
@@ -3040,10 +3040,11 @@ pub(crate) mod tests {
                 before.0 + before.1 + 1,
                 "imported (core's mapping: {cores})"
             );
+            assert_eq!(remaining(), LEN, "the surface's mapping at import: {cores}");
             // Whether the surface's memory is mapped, or the device no longer imports it by its
             // pointer: read in that order, as the runtime frees such an import before it lets the
             // memory go. A dma-buf's import may outlive the mapping (the test's docs).
-            let mapped_while_imported = || crate::os::mapped(base) || imports().0 == before.0;
+            let mapped_while_imported = |bytes| bytes == LEN || imports().0 == before.0;
             let (words, read, held) = (buffer(16), buffer(16), buffer(8));
             let word = |i: usize| {
                 // SAFETY: one of the buffer's four words, which the kernel reads and writes.
@@ -3100,7 +3101,7 @@ pub(crate) mod tests {
                 || crate::remap::VulkanVm::new()
                     .deallocate(pages, LEN)
                     .is_success();
-            let after_the_release = mapped_while_imported();
+            let after_the_release = mapped_while_imported(remaining());
             assert!(
                 running,
                 "released while the kernel ran (core's mapping: {cores})"
@@ -3120,7 +3121,7 @@ pub(crate) mod tests {
             assert!(
                 within(&|| {
                     assert!(
-                        mapped_while_imported(),
+                        mapped_while_imported(remaining()),
                         "mapped while imported (core's mapping: {cores})"
                     );
                     ended.contains(&cb.status())
@@ -3135,11 +3136,12 @@ pub(crate) mod tests {
             );
             assert!(
                 within(&|| {
+                    let bytes = remaining();
                     assert!(
-                        mapped_while_imported(),
+                        mapped_while_imported(bytes),
                         "mapped while imported (core's mapping: {cores})"
                     );
-                    !crate::os::mapped(base)
+                    bytes == 0
                 }),
                 "unmapped once the import was freed (core's mapping: {cores})"
             );

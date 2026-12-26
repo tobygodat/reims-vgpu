@@ -1300,6 +1300,76 @@ pub(crate) mod tests {
             let at = anonymous(None, length, "a test's private pages").unwrap();
             HostAddr::from_addr(at.to_usize())
         }
+
+        pub(crate) fn watch_shared_mapping(at: HostAddr, length: u64) -> impl Fn() -> u64 {
+            use std::os::unix::fs::MetadataExt as _;
+
+            let first = at.addr().to_u64();
+            let end = first + length;
+            let pieces = files::pieces(first, length).unwrap();
+            let [piece] = pieces.as_slice() else {
+                panic!("expected one file mapping");
+            };
+            let offset = piece.backing.offset;
+            let fd = piece.backing.fd.as_raw_fd();
+            let file = std::fs::metadata(format!("/proc/self/fd/{fd}")).unwrap();
+            let device = format!(
+                "{:02x}:{:02x}",
+                libc::major(file.dev()),
+                libc::minor(file.dev())
+            );
+            let inode = file.ino().to_string();
+            move || {
+                let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+                let mut remaining = 0;
+                for line in maps.lines() {
+                    let mut fields = line.split_ascii_whitespace();
+                    let range = fields.next().unwrap();
+                    let perms = fields.next().unwrap();
+                    let start = fields.next().unwrap();
+                    if fields.next().unwrap() != device || fields.next().unwrap() != inode {
+                        continue;
+                    }
+                    let (low, high) = range.split_once('-').unwrap();
+                    let low = u64::from_str_radix(low, 16).unwrap();
+                    let high = u64::from_str_radix(high, 16).unwrap();
+                    let from = first.max(low);
+                    let to = end.min(high);
+                    if from < to {
+                        assert_eq!(perms, "rw-s");
+                        assert_eq!(
+                            u64::from_str_radix(start, 16).unwrap() + (from - low),
+                            offset + (from - first)
+                        );
+                        remaining += to - from;
+                    }
+                }
+                remaining
+            }
+        }
+    }
+
+    #[test]
+    fn a_mapping_at_the_same_address_is_not_the_original_allocation() {
+        let p = page();
+        let at = allocate_aliasable(2 * p).unwrap();
+        let remaining = LinuxVm::watch_shared_mapping(at, 2 * p);
+        assert_eq!(remaining(), 2 * p);
+
+        anonymous(Some(at.addr().to_u64()), p, "a replacement page").unwrap();
+        assert!(mapped(at));
+        assert_eq!(remaining(), p);
+
+        anonymous(Some(at.addr().to_u64()), 2 * p, "replacement pages").unwrap();
+        assert!(mapped(at));
+        assert_eq!(remaining(), 0);
+
+        let other = allocate_aliasable(2 * p).unwrap();
+        vm().remap_shared_overwrite(at, other, 2 * p).unwrap();
+        assert!(mapped(at));
+        assert_eq!(remaining(), 0);
+        assert!(vm().deallocate(at, 2 * p).is_success());
+        assert!(vm().deallocate(other, 2 * p).is_success());
     }
 
     fn read(a: HostAddr, off: u64) -> u8 {
