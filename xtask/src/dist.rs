@@ -95,13 +95,14 @@ impl Platform {
 pub struct Options {
     pub profile: Profile,
     pub platform: Platform,
+    pub static_only: bool,
     /// The directory the tree is written into.
     pub out: PathBuf,
 }
 
 /// The usage line.
 pub const USAGE: &str = "usage: cargo xtask dist [--platform metal|vulkan] \
-[--profile dev|release|checked] [--release] [--out DIR]";
+[--profile dev|release|checked] [--release] [--out DIR] [--static-only (Linux)]";
 
 /// Parses the arguments. The default is a release build on the OS's default platform
 /// (`native::DEFAULT_PLATFORM`), into `<target>/dist` on Metal and `<target>/dist-vulkan` on
@@ -110,6 +111,7 @@ pub fn parse_args(args: &[String], target_dir: &Path) -> Res<Options> {
     let mut profile = Profile("release".to_owned());
     let mut platform = native::DEFAULT_PLATFORM;
     let mut out = None;
+    let mut static_only = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = |name: &str| {
@@ -122,13 +124,20 @@ pub fn parse_args(args: &[String], target_dir: &Path) -> Res<Options> {
             "--profile" => profile = Profile(value("--profile")?),
             "--release" => profile = Profile("release".to_owned()),
             "--out" => out = Some(PathBuf::from(value("--out")?)),
+            "--static-only" if cfg!(target_os = "linux") => static_only = true,
             other => return Err(format!("unknown argument `{other}`\n{USAGE}")),
         }
     }
+    let default_out = if static_only {
+        "dist-static"
+    } else {
+        platform.default_out()
+    };
     Ok(Options {
         profile,
         platform,
-        out: out.unwrap_or_else(|| target_dir.join(platform.default_out())),
+        static_only,
+        out: out.unwrap_or_else(|| target_dir.join(default_out)),
     })
 }
 
@@ -234,7 +243,10 @@ pub fn cmd_dist(args: &[String]) -> Res<bool> {
     let firmware = repo_root().join(FIRMWARE);
     let out = native::dist(&mut System, &o, &target, &header, &firmware)?;
     let license = install_license(&repo_root(), &out)?;
-    for p in layout().into_iter().chain(license) {
+    let files = layout()
+        .into_iter()
+        .filter(|p| !o.static_only || !p.ends_with(".so"));
+    for p in files.chain(license) {
         println!("dist: {}", out.join(p).display());
     }
     Ok(true)
