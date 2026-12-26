@@ -11,19 +11,14 @@
 //! - **Their pointer** (`VK_EXT_external_memory_host`): the driver's. NVIDIA's import keeps the
 //!   pages it was made over: the GPU reads and fills the old pages, whether the range was ever
 //!   touched, and whether or not the GPU used the buffer before the remap (an RTX 5080 Laptop GPU,
-//!   NVIDIA 615.71.09, Linux 7.2, 2026-10-22). Where the device's own check finds its pointer
-//!   imports follow their address (`Device::pointer_imports_follow_their_address`, which the
-//!   runtime measures once per driver, release and kernel: ANV, RADV and lavapipe answer yes), the
-//!   GPU reads the pages mapped there at each submission, which `HostMemory::new`'s contract
-//!   forbids changing under a live buffer, and the runtime's own tests check
-//!   (`tests::pointer_residency` there). And where the device refuses a file's pages by their
-//!   pointer, it imports by their pointer only pages with no file behind them (RADV: amdgpu's
-//!   userptr, of private anonymous pages), and a file's pages mapped under such an import fail
-//!   every later submission of the device: amdgpu gets the import's pages again at each
-//!   submission and refuses them, whatever the submission's commands use, and the runtime answers
-//!   `DeviceLost` (both RADV GPUs above). Neither case is measured ([`unmeasured`], said on
-//!   stderr): the first test maps nothing under such an import, and the second checks nothing
-//!   the GPU read through one.
+//!   NVIDIA 615.71.09, Linux 7.2, 2026-10-22). Lavapipe binds the host address itself (Mesa
+//!   25.2.8, `lvp_AllocateMemory` and `llvmpipe_resource_bind_backing`), so its copies and fills
+//!   reach the new pages. The runtime's `tests::pointer_residency` checks this independently.
+//!   These are driver observations, not Vulkan guarantees: `HostMemory::new` forbids replacing
+//!   pages under a live buffer. The runtime checks the cost of holding idle imports, not which
+//!   pages a kept import sees. [`unmeasured`] preserves the exclusions for idle release and for
+//!   devices refusing file pointers (mapping a file under RADV's anonymous userptr can lose the
+//!   device).
 //!
 //! The library's own unmaps wait for the imports over their pages (`crate::remap`'s `UnmapHold`),
 //! so these measure the ground `crate::remap`'s docs give for pages the library does not unmap.
@@ -32,6 +27,8 @@
 //! new pages where the runtime was told of the remap: by the platform's VM
 //! (`VulkanPlatform::vm`), or by the host's blocks the platform wraps (`Platform::host_blocks`).
 //! Untold, it lies in the live one's import, over the old pages where that import keeps them.
+//! Check the reports and fresh imports independently: on lavapipe the bytes alone cannot tell
+//! the two paths apart.
 //!
 //! On Linux a view can be made only of pages with a file behind them (`os::linux::vm`), so every
 //! range remapped here comes from the platform's `allocate_aliasable`, and the remaps no one is
@@ -49,29 +46,51 @@
     unsafe_code
 )]
 
+use std::ptr::NonNull;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
+use metal2vulkan::device::HostPageTexturePolicy;
+use metal2vulkan::vk::DriverId;
 use reims_vgpu_core::host::{HostBlocks, HostPtr, HostTask, PhysicalMemoryRange};
 use reims_vgpu_core::platform::blit::{BlitCmd, BlitEncoder};
 use reims_vgpu_core::platform::command::{CommandBuffer, CommandQueue};
 use reims_vgpu_core::platform::device::{GpuDevice, NoCopyDeallocator};
 use reims_vgpu_core::platform::os::vm::HostVm;
 use reims_vgpu_core::platform::resource::Buffer;
-use reims_vgpu_core::platform::types::NsRange;
+use reims_vgpu_core::platform::types::{CommandBufferStatus, NsRange};
 use reims_vgpu_core::platform::{HostRange, Platform};
 use reims_vgpu_core::raise::OnFault;
 use reims_vgpu_core::sync::Mutex;
 use reims_vgpu_core::tasks::launcher::{HostSide, ServiceLink, TaskLauncher};
 use reims_vgpu_vulkan::VulkanPlatform;
 use reims_vgpu_vulkan::os::OsVm;
-use reims_vgpu_vulkan::remap::VulkanVm;
+use reims_vgpu_vulkan::remap::{VulkanVm, wait_unimported};
 
 type P = VulkanPlatform;
 type Device = <P as Platform>::Device;
 type BufferOf = <P as Platform>::Buffer;
 
 const LEN: u64 = 0x8000;
+
+/// The device's import counters are process-wide. Keep other tests and the device's own
+/// startup imports out of the intervals we count.
+static MEASURING: Mutex<()> = Mutex::new(());
+
+fn device() -> Device {
+    let dev = VulkanPlatform::system_default_device().unwrap();
+    let wait = Duration::from_secs(30);
+    assert!(dev.raw.settle_submit_checks(wait));
+    if dev.raw.compile_device().policy().host_page_textures == HostPageTexturePolicy::InPlace {
+        assert!(dev.raw.settle_in_place_checks(wait));
+    }
+    eprintln!(
+        "driver {:?}, releases idle pointer imports: {}",
+        dev.raw.properties().description.driver_id,
+        dev.raw.releases_idle_pointer_imports()
+    );
+    dev
+}
 
 /// A launcher no test launches through.
 struct NoLauncher;
@@ -131,6 +150,12 @@ fn gpu_read_then_fill(dev: &Device, src: &BufferOf, fill: u8) -> [u8; 2] {
     }
     cb.commit(OnFault::Return).unwrap();
     cb.wait_until_completed(OnFault::Return).unwrap();
+    assert_eq!(
+        cb.status(),
+        CommandBufferStatus::COMPLETED,
+        "{:?}",
+        cb.error()
+    );
     ends(out.contents())
 }
 
@@ -143,12 +168,16 @@ enum Path {
     DmaBuf,
 }
 
-/// The imports of host pages the device made so far: by their pointer, and of dma-bufs of them.
+/// The device's imports by pointer and dma-buf, and copies made instead of importing.
 /// Counts that only grow, as the runtime may free an earlier buffer's import on a handler thread
 /// meanwhile, after its deallocator ran.
-fn imports_made(dev: &Device) -> (u64, u64) {
+fn imports_made(dev: &Device) -> (u64, u64, u64) {
     let counts = dev.raw.work_counts();
-    (counts.host_pointer_imports_made, counts.dma_buf_imports)
+    (
+        counts.host_pointer_imports_made,
+        counts.dma_buf_imports,
+        counts.copied_host_buffers_made,
+    )
 }
 
 /// Whether `dev` imports a file's pages by their pointer: a no-copy buffer over a fresh range a
@@ -157,22 +186,24 @@ fn files_by_pointer(dev: &Device) -> bool {
     let va = region(0);
     let (buffer, gone, path) = no_copy(dev, va);
     drop(buffer);
-    released(&[gone]);
+    released(va, &[gone]);
     assert!(OsVm::new().deallocate(va, LEN).is_success());
-    path == Some(Path::Pointer)
+    path.unwrap() == Path::Pointer
 }
 
-/// Why GPU work after a file's pages were mapped, untold, under an import of `path` is not
-/// measured on `dev` (module docs), or `None` where it is: always for dma-bufs; for a pointer,
-/// where the device's check finds its pointer imports follow their address, or the device refuses
-/// a file's pages by their pointer. The check answers within milliseconds of the device's making,
-/// waited for here up to 10 s; unanswered, it reads as not following.
+/// Why the original import cannot be tested. Lavapipe reaches the new pages by address
+/// whether it keeps the import or makes it again.
 fn unmeasured(dev: &Device, path: Path) -> Option<&'static str> {
-    let _ = dev.raw.settle_submit_checks(Duration::from_secs(10));
-    let releases = dev.raw.releases_idle_pointer_imports();
     match path {
         Path::DmaBuf => None,
-        Path::Pointer if releases => Some(
+        Path::Pointer if follows_address(dev.raw.properties().description.driver_id, path) => {
+            assert!(
+                files_by_pointer(dev),
+                "lavapipe must import the file by pointer"
+            );
+            None
+        }
+        Path::Pointer if dev.raw.releases_idle_pointer_imports() => Some(
             "the device releases an idle pointer import and imports the pages again at the \
              buffer's next use",
         ),
@@ -192,11 +223,9 @@ fn no_copy(dev: &Device, va: HostPtr) -> (BufferOf, mpsc::Receiver<()>, Option<P
         let _ = released.send(());
     });
     // SAFETY: `va..va + LEN` stays mapped and readable until the buffer's deallocator runs: each
-    // caller deallocates it only after that, and a remap replaces its pages in one call, never
-    // leaving it unmapped. Under the runtime's buffer the range's pages may change only where the
-    // runtime is told before a buffer over them is made, which these tests break on purpose, as
-    // it is what they measure; nothing touches freed memory for it: the pages the buffer was made
-    // over stay pinned by the driver's import, and the test reaches the range only through `va`.
+    // caller waits for the import to go before deallocating. The live-remap diagnostics break
+    // the runtime's same-backing rule on purpose, replacing the mapping at the same address
+    // with no command in flight.
     let range = unsafe { HostRange::new(va, LEN) };
     let before = imports_made(dev);
     let buffer = dev
@@ -204,16 +233,18 @@ fn no_copy(dev: &Device, va: HostPtr) -> (BufferOf, mpsc::Receiver<()>, Option<P
         .unwrap()
         .unwrap();
     let after = imports_made(dev);
+    assert_eq!(before.2, after.2, "a copy is not an import");
     let path = match (after.0 > before.0, after.1 > before.1) {
-        (true, _) => Some(Path::Pointer),
-        (_, true) => Some(Path::DmaBuf),
-        _ => None,
+        (true, false) => Some(Path::Pointer),
+        (false, true) => Some(Path::DmaBuf),
+        (false, false) => None,
+        (true, true) => panic!("ambiguous import: {before:?} -> {after:?}"),
     };
     (buffer, gone, path)
 }
 
-/// The buffers' deallocators ran.
-fn released(gone: &[mpsc::Receiver<()>]) {
+/// The deallocators ran and the runtime freed the imports before the test unmaps the range.
+fn released(va: HostPtr, gone: &[mpsc::Receiver<()>]) {
     for gone in gone {
         assert_eq!(
             gone.recv_timeout(Duration::from_secs(10)),
@@ -221,20 +252,20 @@ fn released(gone: &[mpsc::Receiver<()>]) {
             "the buffer's deallocator ran"
         );
     }
+    assert!(wait_unimported(
+        NonNull::new(va.as_ptr()).unwrap(),
+        LEN,
+        Duration::from_secs(10)
+    ));
 }
 
 /// What the GPU sees of a no-copy buffer over `va` (`LEN` bytes) with other pages of `0xe5`
 /// remapped over `va`, untold, after `before` ran on the buffer: the first and last bytes it
 /// copies out of the buffer, then, after it fills the buffer with `0x7c`, those of `va` and of the
-/// new pages; `None`, with no remap, where that is not measured under the buffer's import
+/// new pages; no remap where that is not measured under the buffer's import
 /// ([`unmeasured`], said on stderr with `label`). Both ranges are deallocated once the buffer's
 /// deallocator ran.
-fn remapped(
-    dev: &Device,
-    label: &str,
-    va: HostPtr,
-    before: impl Fn(&BufferOf),
-) -> Option<[[u8; 2]; 3]> {
+fn remapped(dev: &Device, label: &str, va: HostPtr, old: u8, before: impl Fn(&BufferOf)) {
     let vm = OsVm::new();
     let (buffer, gone, path) = no_copy(dev, va);
     let path = path.unwrap();
@@ -246,18 +277,31 @@ fn remapped(
             None
         }
         None => {
+            let reports = dev.raw.work_counts().host_remaps_over_imports;
             vm.remap_shared_overwrite(va, new, LEN).unwrap();
+            assert_eq!(
+                dev.raw.work_counts().host_remaps_over_imports,
+                reports,
+                "{label}"
+            );
             assert_eq!(ends(va), [0xe5; 2], "the CPU sees the new pages");
             let read = gpu_read_then_fill(dev, &buffer, 0x7c);
             Some([read, ends(va), ends(new)])
         }
     };
     drop(buffer);
-    released(&[gone]);
+    released(va, &[gone]);
     for mapping in [va, new] {
         assert!(vm.deallocate(mapping, LEN).is_success());
     }
-    seen
+    if let Some(seen) = seen {
+        eprintln!("{label}: {path:?}, untold, {seen:x?}");
+        assert_eq!(
+            seen,
+            untold(dev.raw.properties().description.driver_id, path, old),
+            "{label}: {path:?}"
+        );
+    }
 }
 
 /// The GPU reads the old pages (`old`), and fills them where the range no longer shows them.
@@ -268,46 +312,116 @@ fn not_seen(old: u8) -> [[u8; 2]; 3] {
 /// The GPU reads the new pages, and fills them, which the range and the new mapping show.
 const SEEN: [[u8; 2]; 3] = [[0xe5; 2], [0x7c; 2], [0x7c; 2]];
 
-/// A remap under a no-copy buffer, made over a fresh range of private anonymous pages never
-/// touched, over touched pages of a file (`0xa1`), both after the buffer was made and before its
-/// first GPU use, and after that use (`0xc3`): the GPU reads and fills the old pages every time,
-/// wherever the remap is measured under the buffer's import
+fn follows_address(driver: Option<DriverId>, path: Path) -> bool {
+    path == Path::Pointer && driver == Some(DriverId::MESA_LLVMPIPE)
+}
+
+fn untold(driver: Option<DriverId>, path: Path, old: u8) -> [[u8; 2]; 3] {
+    if follows_address(driver, path) {
+        SEEN
+    } else {
+        not_seen(old)
+    }
+}
+
+/// Only the measured pointer path uses the new-page expectation.
+#[test]
+fn only_lavapipe_pointer_imports_expect_the_replacement_pages() {
+    let lvp = Some(DriverId::MESA_LLVMPIPE);
+    assert_eq!(untold(lvp, Path::Pointer, 0xa1), SEEN);
+    for (driver, path) in [
+        (lvp, Path::DmaBuf),
+        (Some(DriverId::NVIDIA_PROPRIETARY), Path::Pointer),
+        (Some(DriverId::MESA_RADV), Path::DmaBuf),
+        (None, Path::Pointer),
+    ] {
+        for old in [0, 0xa1, 0xc3] {
+            assert_eq!(untold(driver, path, old), [[old; 2], [0xe5; 2], [0xe5; 2]]);
+        }
+    }
+}
+
+/// With no live import at the remap, every driver must read and fill the replacement pages
+/// and leave the original file alone, even without notification.
+#[test]
+fn a_remap_after_release_changes_only_the_new_pages() {
+    let _measuring = MEASURING.lock();
+    let dev = device();
+    let vm = OsVm::new();
+    let va = vm.allocate_anywhere(LEN).unwrap();
+    let old = region(0xa1);
+    let new = region(0xe5);
+    for (pages, expected, fill) in [(old, 0xa1, 0xc3), (new, 0xe5, 0x7c)] {
+        vm.remap_shared_overwrite(va, pages, LEN).unwrap();
+        let (buffer, gone, path) = no_copy(&dev, va);
+        assert!(path.is_some(), "a fresh import");
+        assert_eq!(gpu_read_then_fill(&dev, &buffer, fill), [expected; 2]);
+        assert_eq!(ends(va), [fill; 2]);
+        assert_eq!(ends(pages), [fill; 2]);
+        assert_eq!(gone.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert!(!wait_unimported(
+            NonNull::new(va.as_ptr()).unwrap(),
+            LEN,
+            Duration::ZERO
+        ));
+        drop(buffer);
+        released(va, &[gone]);
+    }
+    assert_eq!(ends(old), [0xc3; 2]);
+    for mapping in [va, old, new] {
+        assert!(vm.deallocate(mapping, LEN).is_success());
+    }
+}
+
+/// Untouched, CPU-touched, and GPU-used file pages. The fork's `allocate_anywhere` also
+/// creates a shared memfd. Check the old pages for pinned imports and the new ones on lavapipe.
 #[test]
 fn a_no_copy_buffer_keeps_the_pages_it_was_made_over() {
-    let dev = VulkanPlatform::system_default_device().unwrap();
+    let _measuring = MEASURING.lock();
+    let dev = device();
     let untouched = OsVm::new().allocate_anywhere(LEN).unwrap();
-    let seen = [
-        remapped(&dev, "untouched", untouched, |_| ()),
-        remapped(&dev, "touched", region(0xa1), |_| ()),
-        remapped(&dev, "used by the GPU", region(0xc3), |b| {
-            assert_eq!(gpu_read_then_fill(&dev, b, 0xc3), [0xc3; 2]);
-        }),
-    ];
-    for (seen, old) in seen.into_iter().zip([0, 0xa1, 0xc3]) {
-        assert!(seen.is_none_or(|seen| seen == not_seen(old)), "{seen:x?}");
-    }
+    remapped(&dev, "untouched", untouched, 0, |_| ());
+    remapped(&dev, "touched", region(0xa1), 0xa1, |_| ());
+    remapped(&dev, "used by the GPU", region(0xc3), 0xc3, |b| {
+        assert_eq!(gpu_read_then_fill(&dev, b, 0xc3), [0xc3; 2]);
+    });
+}
+
+struct After {
+    seen: [[u8; 2]; 3],
+    first: Path,
+    second: Option<Path>,
+    reports: u64,
 }
 
 /// What the GPU sees of a buffer B made over `va` (`LEN` bytes of `0xa1`) after `remap` put other
 /// pages of `0xe5` there, while a buffer A made over the same bytes before, which the GPU read
 /// and then filled with `0xc3`, lives: B's first and last bytes copied out, then, after the GPU
-/// fills B with `0x7c`, those of `va` and of the new pages (the answer's second); and how the
-/// runtime imported A's pages.
-fn made_after(dev: &Device, va: HostPtr, remap: impl FnOnce() -> HostPtr) -> ([[u8; 2]; 3], Path) {
+/// fills B with `0x7c`, those of `va` and of the new pages. Count reports touching A's import
+/// and check whether B required a fresh import.
+fn made_after(dev: &Device, va: HostPtr, remap: impl FnOnce() -> HostPtr) -> After {
     let (a, a_gone, path) = no_copy(dev, va);
     assert_eq!(gpu_read_then_fill(dev, &a, 0xc3), [0xa1; 2]);
+    assert_eq!(ends(va), [0xc3; 2]);
+    let before = dev.raw.work_counts().host_remaps_over_imports;
     let new = remap();
+    let reports = dev.raw.work_counts().host_remaps_over_imports - before;
     assert_eq!(ends(va), [0xe5; 2], "the CPU sees the new pages");
-    let (b, b_gone, _) = no_copy(dev, va);
+    let (b, b_gone, second) = no_copy(dev, va);
     let seen = [gpu_read_then_fill(dev, &b, 0x7c), ends(va), ends(new)];
     drop((b, a));
-    released(&[b_gone, a_gone]);
+    released(va, &[b_gone, a_gone]);
     assert!(OsVm::new().deallocate(new, LEN).is_success());
-    (seen, path.unwrap())
+    After {
+        seen,
+        first: path.unwrap(),
+        second,
+        reports,
+    }
 }
 
 /// [`made_after`] a remap through `vm`.
-fn made_after_a_remap(dev: &Device, vm: &dyn HostVm) -> ([[u8; 2]; 3], Path) {
+fn made_after_a_remap(dev: &Device, vm: &dyn HostVm) -> After {
     let va = region(0xa1);
     let seen = made_after(dev, va, || {
         let new = region(0xe5);
@@ -363,7 +477,7 @@ fn host_blocks() -> HostBlocks {
 
 /// [`made_after`] the host's blocks unmapped the task's first `LEN` bytes and mapped other pages
 /// there, through `blocks` (the host's, or what the platform answered for them).
-fn made_after_the_host_remaps(dev: &Device, blocks: &HostBlocks) -> ([[u8; 2]; 3], Path) {
+fn made_after_the_host_remaps(dev: &Device, blocks: &HostBlocks) -> After {
     let (create, destroy) = (blocks.create_task.as_ref(), blocks.destroy_task.as_ref());
     let (map, unmap) = (blocks.map_memory.as_ref(), blocks.unmap_memory.as_ref());
     let pages = |at: HostPtr| PhysicalMemoryRange {
@@ -387,26 +501,51 @@ fn made_after_the_host_remaps(dev: &Device, blocks: &HostBlocks) -> ([[u8; 2]; 3
 
 /// A buffer made over the bytes of a live one after a remap there takes the new pages where the
 /// runtime was told of it, by the platform's VM or the host's blocks the platform wraps; untold,
-/// it lies in the live one's import, and where that import keeps its pages ([`unmeasured`]) the
-/// GPU reads what that one wrote and fills the old pages
+/// it lies in the live one's import, even where that import follows the address.
 #[test]
 fn a_buffer_made_after_a_remap_the_runtime_was_told_of_takes_the_new_pages() {
-    let dev = VulkanPlatform::system_default_device().unwrap();
+    let _measuring = MEASURING.lock();
+    let dev = device();
     let p = VulkanPlatform::new(Box::new(NoLauncher));
-    assert_eq!(made_after_a_remap(&dev, p.vm()).0, SEEN);
     let blocks = p.host_blocks(host_blocks());
-    assert_eq!(made_after_the_host_remaps(&dev, &blocks).0, SEEN);
-    let untold = [
-        ("the OS's VM", made_after_a_remap(&dev, &OsVm::new())),
+    let cases = [
+        ("platform VM", 1, made_after_a_remap(&dev, p.vm())),
+        (
+            "wrapped unmap and map",
+            2,
+            made_after_the_host_remaps(&dev, &blocks),
+        ),
+        ("the OS's VM", 0, made_after_a_remap(&dev, &OsVm::new())),
         (
             "the host's blocks",
+            0,
             made_after_the_host_remaps(&dev, &host_blocks()),
         ),
     ];
-    for (label, (seen, path)) in untold {
-        match unmeasured(&dev, path) {
-            None => assert_eq!(seen, not_seen(0xc3), "{label}"),
-            Some(why) => eprintln!("{label}: not measured ({path:?}): {why}"),
+    for (label, expected_reports, after) in cases {
+        let After {
+            seen,
+            first,
+            second,
+            reports,
+        } = after;
+        eprintln!("{label}: {first:?}, reports={reports}, second import {second:?}, {seen:x?}");
+        assert_eq!(reports, expected_reports, "{label}: reports touching A");
+        assert_eq!(
+            second.is_some(),
+            expected_reports != 0,
+            "{label}: fresh import for B"
+        );
+        if expected_reports != 0 {
+            assert_eq!(seen, SEEN, "{label}");
+        } else if let Some(why) = unmeasured(&dev, first) {
+            eprintln!("{label}: not measured ({first:?}): {why}");
+        } else {
+            assert_eq!(
+                seen,
+                untold(dev.raw.properties().description.driver_id, first, 0xc3),
+                "{label}"
+            );
         }
     }
 }
